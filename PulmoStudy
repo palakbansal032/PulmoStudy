@@ -1,0 +1,211 @@
+npm init -y
+npm install express cors dotenv pg jsonwebtoken bcrypt express-fileupload openai
+PORT=5000
+DATABASE_URL=your_supabase_or_postgresql_connection_string
+JWT_SECRET=super_secret_dropdown_key_123
+OPENAI_API_KEY=your_openai_api_key_here
+-- Users Table
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Decks Table
+CREATE TABLE decks (
+    id SERIAL PRIMARY KEY,
+    user_id INT REFERENCES users(id) ON DELETE CASCADE,
+    title VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Flashcards Table
+CREATE TABLE flashcards (
+    id SERIAL PRIMARY KEY,
+    deck_id INT REFERENCES decks(id) ON DELETE CASCADE,
+    front TEXT NOT NULL,
+    back TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const fileUpload = require('express-fileupload');
+const { Pool } = require('pg');
+const { OpenAI } = require('openai');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+app.use(fileUpload());
+
+// Database Connection
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+});
+
+// Initialize OpenAI
+const openai = new OpenAI({
+    apiKey: process.env.OPENAI_API_KEY,
+});
+
+// Middleware: Authenticate User JWT Token
+const authenticateToken = (req, res, next) => {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    
+    if (!token) return res.status(401).json({ error: "Access denied. Token missing." });
+
+    jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
+        if (err) return res.status(403).json({ error: "Invalid or expired token." });
+        req.user = user;
+        next();
+    });
+};
+
+// ==========================================
+// AUTHENTICATION ENDPOINTS (Option 1)
+// ==========================================
+
+// Register User
+app.post('/api/auth/register', async (req, res) => {
+    try {
+        const { email, password } = req.body;
+        if (!email || !password) return res.status(400).json({ error: "Email and password required" });
+
+        const salt = await bcrypt.genSalt(10);
+        const passwordHash = await bcrypt.hash(password, salt);
+
+        const newUser = await pool.query(
+            "INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email",
+            [email, passwordHash]
+        );
+
+        res.status(201).json({ message: "User registered successfully!", user: newUser.rows[0] });
+    } catch (err) {
+        if (err.code === '23505') return res.status(400).json({ error: "Email already exists" });
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Login User
+app.post('/api/auth/login', async (req, res) => {
+    try {
+        const { email, password } = req.body;
+        const userResult = await pool.query("SELECT * FROM users WHERE email = $1", [email]);
+        
+        if (userResult.rows.length === 0) return res.status(400).json({ error: "Invalid credentials" });
+        const user = userResult.rows[0];
+
+        const validPassword = await bcrypt.compare(password, user.password_hash);
+        if (!validPassword) return res.status(400).json({ error: "Invalid credentials" });
+
+        const token = jwt.sign({ id: user.id, email: user.email }, process.env.JWT_SECRET, { expiresIn: '7d' });
+        res.json({ token, user: { id: user.id, email: user.email } });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ==========================================
+// AI FLASHCARD GENERATION ENDPOINT (Option 2)
+// ==========================================
+
+app.post('/api/generate-deck', authenticateToken, async (req, res) => {
+    try {
+        const { deckTitle, studyText } = req.body;
+        const userId = req.user.id;
+
+        if (!deckTitle || !studyText) {
+            return res.status(400).json({ error: "Please provide a deck title and reference text." });
+        }
+
+        // 1. Call OpenAI to convert the raw text into structured JSON flashcards
+        const aiPrompt = `
+            You are an expert study assistant. Analyze the following text and extract key concepts to create flashcards.
+            Return ONLY a valid JSON array of objects. Each object must have a "front" key (question/concept) and a "back" key (answer/explanation).
+            Do not include markdown formatting, backticks (\`\`\`), or wordy introductions. Just return the raw JSON array.
+
+            Text to analyze:
+            "${studyText}"
+        `;
+
+        const response = await openai.chat.completions.create({
+            model: "gpt-4o",
+            messages: [{ role: "user", content: aiPrompt }],
+            temperature: 0.7,
+        });
+
+        // 2. Parse the AI Response cleanly
+        let rawContent = response.choices[0].message.content.trim();
+        // Strip out accidental markdown block syntax if the AI includes it anyway
+        if (rawContent.startsWith("```json")) rawContent = rawContent.substring(7, rawContent.length - 3);
+        if (rawContent.startsWith("```")) rawContent = rawContent.substring(3, rawContent.length - 3);
+        
+        const flashcardsArray = JSON.parse(rawContent.trim());
+
+        // 3. Database Transaction: Save Deck Title & Flashcards securely
+        const newDeck = await pool.query(
+            "INSERT INTO decks (user_id, title) VALUES ($1, $2) RETURNING id, title",
+            [userId, deckTitle]
+        );
+        const deckId = newDeck.rows[0].id;
+
+        // Insert every generated card into the database assigned to this deck
+        const cardInsertPromises = flashcardsArray.map(card => {
+            return pool.query(
+                "INSERT INTO flashcards (deck_id, front, back) VALUES ($1, $2, $3)",
+                [deckId, card.front, card.back]
+            );
+        });
+        await Promise.all(cardInsertPromises);
+
+        // 4. Send back the finalized study data
+        res.status(201).json({
+            message: "AI Flashcard Deck generated successfully!",
+            deckId: deckId,
+            title: deckTitle,
+            cardsGenerated: flashcardsArray.length,
+            cards: flashcardsArray
+        });
+
+    } catch (err) {
+        console.error("Error generating deck:", err);
+        res.status(500).json({ error: "Failed to generate deck via AI. Ensure valid API keys and try again." });
+    }
+});
+
+// Fetch all decks for logged-in user
+app.get('/api/decks', authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query("SELECT * FROM decks WHERE user_id = $1 ORDER BY created_at DESC", [req.user.id]);
+        res.json(result.rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Fetch all cards inside a specific deck
+app.get('/api/decks/:id/cards', authenticateToken, async (req, res) => {
+    try {
+        const result = await pool.query(
+            "SELECT flashcards.* FROM flashcards JOIN decks ON flashcards.deck_id = decks.id WHERE decks.id = $1 AND decks.user_id = $2",
+            [req.params.id, req.user.id]
+        );
+        res.json(result.rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Start Engine
+app.listen(PORT, () => {
+    console.log(`🚀 Study Hub Backend Engine running safely on port ${PORT}`);
+});
+node server.js
